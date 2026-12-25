@@ -1,0 +1,66 @@
+name: Build APK from zip
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Unzip project
+        run: |
+          ZIP=$(ls *.zip | head -n 1)
+          if [ -z "$ZIP" ]; then echo "No zip file found in the repo. Upload the project zip first."; exit 1; fi
+          echo "Using $ZIP"
+          APP=$(basename "$ZIP" .zip | sed 's/ *([0-9]*)$//; s/ /_/g')
+          echo "APP=$APP" >> $GITHUB_ENV
+          rm -rf build_src
+          unzip -q "$ZIP" -d build_src
+          PROJ=$(dirname "$(find build_src -name settings.gradle -not -path '*/__MACOSX/*' | head -n 1)")
+          echo "Project folder: $PROJ"
+          echo "PROJ=$PROJ" >> $GITHUB_ENV
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Accept Android licenses (uses the preinstalled SDK)
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "8.9"
+
+      - name: Build APK
+        run: cd "$PROJ" && gradle assembleRelease --no-daemon
+
+      - name: Sign APK with this repo's permanent key
+        run: |
+          mkdir -p signing
+          if [ ! -f signing/release.keystore ]; then
+            echo "No key yet - creating the permanent key for this app"
+            keytool -genkeypair -keystore signing/release.keystore -alias app -keyalg RSA -keysize 2048 -validity 36500 -storepass steveapps -keypass steveapps -dname "CN=Steve Apps"
+            git config user.name "github-actions"
+            git config user.email "github-actions@users.noreply.github.com"
+            git add signing/release.keystore
+            git commit -m "Add permanent signing key [skip ci]"
+            git push
+          fi
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          APK=$(ls "$PROJ"/app/build/outputs/apk/release/*.apk | head -n 1)
+          "$BT/zipalign" -f -p 4 "$APK" aligned.apk
+          "$BT/apksigner" sign --ks signing/release.keystore --ks-pass pass:steveapps --key-pass pass:steveapps --ks-key-alias app --out "$APP.apk" aligned.apk
+
+      - name: Publish APK as a downloadable release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: ${{ env.APP }} build ${{ github.run_number }}
+          files: ${{ env.APP }}.apk
